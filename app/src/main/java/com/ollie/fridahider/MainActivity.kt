@@ -76,7 +76,7 @@ class MainActivity : AppCompatActivity() {
 
             log("[*] Spawning $targetPackage...")
             val injectCmd = "cd $HIDDEN_DIR && ./fi -f $targetPackage -s ./cloak.js"
-            
+
             Thread {
                 val result = Shell.cmd(injectCmd).exec()
                 result.out.forEach { log("[>] $it") }
@@ -92,14 +92,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun extractAsset(assetName: String, targetName: String) {
         try {
-            val file = File("$HIDDEN_DIR$targetName")
-            if (!file.exists()) {
+            val tempFile = File(cacheDir, targetName)
+            if (!tempFile.exists()) {
                 val inputStream = assets.open(assetName)
-                val outputStream = FileOutputStream(file)
+                val outputStream = FileOutputStream(tempFile)
                 inputStream.copyTo(outputStream)
                 inputStream.close()
                 outputStream.close()
             }
+
+            Shell.cmd("cp ${tempFile.absolutePath} $HIDDEN_DIR$targetName").exec()
+            Shell.cmd("chmod 755 $HIDDEN_DIR$targetName").exec()
+
+            tempFile.delete()
         } catch (e: Exception) {
             log("[-] Failed to extract $assetName: ${e.message}")
         }
