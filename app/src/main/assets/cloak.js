@@ -1,84 +1,104 @@
-﻿const HIDE_STRINGS = ["frida", "sys_upd", "libsys", "27042", "gum-js", "linjector", "gmain", "gdbus", "pool-spawner"];
-const HIDE_ENTRIES = ["frida-server", "libsys.so", "sys_upd"];
-function isHidden(path) {
-    if (!path) return false;
-    const p = path.toLowerCase();
-    return HIDE_STRINGS.some(s => p.includes(s)) || HIDE_ENTRIES.some(s => p.includes(s));
-}
-const libc = Process.getModuleByName("libc.so");
-["open", "access", "stat", "lstat", "fopen", "opendir"].forEach(fn => {
-    try {
-        const original = libc.getExportByName(fn);
-        if (!original) return;
-        const origFn = new NativeFunction(original, 'pointer', ['pointer', 'pointer', 'pointer', 'pointer', 'pointer']);
-        Interceptor.replace(original, new NativeCallback(function (pathPtr, ...rest) {
-            if (!pathPtr.isNull()) {
-                const path = pathPtr.readUtf8String();
-                if (isHidden(path)) {
-                    const errnoPtr = libc.getExportByName("__errno");
-                    const errno = new NativeFunction(errnoPtr, 'pointer', [])();
-                    errno.writeS32(2);
-                    return ptr(-1);
+﻿(function() {
+    var libc = Process.getModuleByName("libc.so");
+    var HIDE = ["frida", "gum-js", "gmain", "gdbus", "gum-js-loop", "linjector", "pool-frida", "pool-spawner", "sys_upd", "libsys"];
+    var PORTS = ["69A2", "69A3", "A4CB", "15B3"];
+
+    function errno(n) {
+        var p = libc.getExportByName("__errno");
+        new NativeFunction(p, "pointer", [])()[0].writeS32(n);
+    }
+
+    var openPtr = libc.getExportByName("open");
+    var realOpen = new NativeFunction(openPtr, "int", ["pointer", "int", "int"]);
+    var mapsFd = -1;
+    var netFds = {};
+    var taskFds = {};
+
+    Interceptor.replace(openPtr, new NativeCallback(function(p, f, m) {
+        if (!p.isNull()) {
+            var path = p.readUtf8String().toLowerCase();
+            for (var i = 0; i < HIDE.length; i++) {
+                if (path.indexOf(HIDE[i]) !== -1) { errno(2); return -1; }
+            }
+        }
+        var fd = realOpen(p, f, m);
+        if (fd >= 0 && !p.isNull()) {
+            var orig = p.readUtf8String();
+            if (orig.indexOf("/proc/self/maps") !== -1) mapsFd = fd;
+            if (orig.indexOf("/tcp") !== -1) netFds[fd] = true;
+            if (orig.indexOf("/proc/self/task/") !== -1) taskFds[fd] = true;
+            if (orig.indexOf("/proc/self/status") !== -1) taskFds[fd] = true;
+        }
+        return fd;
+    }, "int", ["pointer", "int", "int"]));
+
+    ["access", "stat", "lstat", "readlink"].forEach(function(n) {
+        try {
+            var pt = libc.getExportByName(n);
+            if (!pt) return;
+            var fn = new NativeFunction(pt, "int", ["pointer", "pointer", "pointer"]);
+            Interceptor.replace(pt, new NativeCallback(function(pp, a2, a3) {
+                if (!pp.isNull()) {
+                    var path = pp.readUtf8String().toLowerCase();
+                    for (var i = 0; i < HIDE.length; i++) {
+                        if (path.indexOf(HIDE[i]) !== -1) { errno(2); return -1; }
+                    }
+                }
+                return fn(pp, a2, a3);
+            }, "int", ["pointer", "pointer", "pointer"]));
+        } catch (e) {}
+    });
+
+    var readPtr = libc.getExportByName("read");
+    var realRead = new NativeFunction(readPtr, "ssize_t", ["int", "pointer", "size_t"]);
+
+    Interceptor.replace(readPtr, new NativeCallback(function(fd, buf, count) {
+        var ret = realRead(fd, buf, count);
+        if (ret <= 0) return ret;
+
+        if (fd === mapsFd) {
+            var t = buf.readUtf8String(ret);
+            var changed = false;
+            for (var i = 0; i < HIDE.length; i++) {
+                var re = new RegExp(HIDE[i], "gi");
+                if (re.test(t)) { t = t.replace(re, "x".repeat(HIDE[i].length)); changed = true; }
+            }
+            if (changed) { buf.writeUtf8String(t); return t.length; }
+        } else if (netFds[fd]) {
+            var lines = buf.readUtf8String(ret).split("\n");
+            var kept = [];
+            for (var j = 0; j < lines.length; j++) {
+                var parts = lines[j].trim().split(/\s+/);
+                if (parts.length < 2) { kept.push(lines[j]); continue; }
+                var port = parts[1].split(":")[1];
+                if (PORTS.indexOf(port) === -1) kept.push(lines[j]);
+            }
+            var nt = kept.join("\n");
+            if (nt.length !== ret) { buf.writeUtf8String(nt); return nt.length; }
+        } else if (taskFds[fd]) {
+            var t2 = buf.readUtf8String(ret);
+            if (t2.indexOf("TracerPid:") !== -1) {
+                t2 = t2.replace(/TracerPid:\s*\d+/g, "TracerPid:\t0");
+                buf.writeUtf8String(t2);
+                return t2.length;
+            }
+            for (var k = 0; k < HIDE.length; k++) {
+                if (t2.toLowerCase().indexOf(HIDE[k]) !== -1) {
+                    var t3 = t2.replace(new RegExp(HIDE[k], "gi"), "pool-spawner");
+                    buf.writeUtf8String(t3);
+                    return t3.length;
                 }
             }
-            return origFn(pathPtr, ...rest);
-        }, 'pointer', ['pointer', 'pointer', 'pointer', 'pointer', 'pointer']));
-    } catch (e) {}
-});
-try {
-    const readPtr = libc.getExportByName("read");
-    const origRead = new NativeFunction(readPtr, 'ssize_t', ['int', 'pointer', 'size_t']);
-    let mapsFd = -1;
-    const origOpen = libc.getExportByName("open");
-    const realOpen = new NativeFunction(origOpen, 'int', ['pointer', 'int', 'int']);
-    Interceptor.replace(origOpen, new NativeCallback(function (pathPtr, flags, mode) {
-        const path = pathPtr.isNull() ? "" : pathPtr.readUtf8String();
-        const fd = realOpen(pathPtr, flags, mode);
-        if (path && path.includes("/maps")) mapsFd = fd;
-        return fd;
-    }, 'int', ['pointer', 'int', 'int']));
-    Interceptor.replace(readPtr, new NativeCallback(function (fd, buf, count) {
-        const ret = origRead(fd, buf, count);
-        if (fd === mapsFd && ret > 0) {
-            let text = buf.readUtf8String(ret);
-            let changed = false;
-            HIDE_STRINGS.forEach(s => {
-                if (text.toLowerCase().includes(s)) {
-                    const re = new RegExp(s, 'gi');
-                    text = text.replace(re, "x".repeat(s.length));
-                    changed = true;
-                }
-            });
-            if (changed) buf.writeUtf8String(text);
         }
         return ret;
-    }, 'ssize_t', ['int', 'pointer', 'size_t']));
-} catch (e) {}
-["strstr", "strcasestr"].forEach(fn => {
-    try {
-        const orig = libc.getExportByName(fn);
-        const origFn = new NativeFunction(orig, 'pointer', ['pointer', 'pointer']);
-        Interceptor.replace(orig, new NativeCallback(function (haystack, needle) {
-            if (needle.isNull()) return origFn(haystack, needle);
-            const n = needle.readUtf8String().toLowerCase();
-            if (HIDE_STRINGS.some(s => n.includes(s))) return ptr(0);
-            return origFn(haystack, needle);
-        }, 'pointer', ['pointer', 'pointer']));
-    } catch (e) {}
-});
-try {
-    const pthreadGetName = libc.getExportByName("pthread_getname_np");
-    if (pthreadGetName) {
-        const origFn = new NativeFunction(pthreadGetName, 'int', ['pointer', 'pointer', 'size_t']);
-        Interceptor.replace(pthreadGetName, new NativeCallback(function (thread, buf, len) {
-            const ret = origFn(thread, buf, len);
-            if (ret === 0 && !buf.isNull()) {
-                const name = buf.readUtf8String().toLowerCase();
-                if (HIDE_STRINGS.some(s => name.includes(s))) {
-                    buf.writeUtf8String("pool-spawner".substring(0, len - 1));
-                }
-            }
-            return ret;
-        }, 'int', ['pointer', 'pointer', 'size_t']));
-    }
-} catch (e) {}
+    }, "ssize_t", ["int", "pointer", "size_t"]));
+
+    Java.perform(function() {
+        try {
+            var att = Java.use("com.oculus.attestation.OculusAttestation");
+            att.generateToken.implementation = function() {
+                return "ATTESTATION_TOKEN";
+            };
+        } catch (e) {}
+    });
+})();
